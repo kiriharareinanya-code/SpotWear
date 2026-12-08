@@ -1,0 +1,23 @@
+# Gradle & Build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+.cxx/
+
+# Rust build artifacts (keep rust-audio/patches/, Cargo.toml, Cargo.lock, and app/src/main/jniLibs/**/*.so)
+rust-audio/target/
+
+# Local / IDE config
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Keystores, tokens, logs, profiling
+*.jks
+*.keystore
+*token*.json
+*.log
+*.hprof
