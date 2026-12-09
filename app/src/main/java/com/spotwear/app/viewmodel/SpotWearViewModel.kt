@@ -100,6 +100,7 @@ class SpotWearViewModel(
     private var expectedLocalPlaying: Boolean? = null
     private var hasObservedPlayingForIntent: Boolean = false
     private var isFallbackActive: Boolean = false
+    private var librespotAudioKeyBlocked: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -176,7 +177,8 @@ class SpotWearViewModel(
                     val restarted = fallbackAudioPlayer?.playTrack(
                         currentTrack.title,
                         currentTrack.artist,
-                        currentTrack.previewUrl
+                        currentTrack.previewUrl,
+                        currentTrack.durationMs
                     ) ?: false
                     if (!restarted) {
                         isFallbackActive = false
@@ -315,41 +317,7 @@ class SpotWearViewModel(
                 if (expectedLocalPlaying == false) return
                 localAudioEngine?.stop()
                 val track = state.playback.currentTrack
-                val fallback = fallbackAudioPlayer
-                if (track == null || fallback == null) {
-                    expectedLocalPlaying = false
-                    hasObservedPlayingForIntent = false
-                    _uiState.update { it.copy(playback = it.playback.copy(isPlaying = false)) }
-                    showBanner("该曲目暂不支持手表本地播放")
-                    return
-                }
-                fallbackJob?.cancel()
-                val targetTrackId = track.id
-                fallbackJob = viewModelScope.launch {
-                    val started = fallback.playTrack(track.title, track.artist, track.previewUrl)
-                    val latest = _uiState.value
-                    if (latest.playback.currentTrack?.id != targetTrackId ||
-                        latest.playback.activeDevice?.id != WATCH_SPEAKER_DEVICE.id ||
-                        expectedLocalPlaying == false
-                    ) {
-                        if (started) fallback.stop()
-                        return@launch
-                    }
-                    if (started) {
-                        isFallbackActive = true
-                        expectedLocalPlaying = true
-                        _uiState.update {
-                            it.copy(playback = it.playback.copy(isPlaying = true, progressMs = 0L))
-                        }
-                        showBanner("Spotify 密钥受限，已切换扬声器试听外放")
-                    } else {
-                        isFallbackActive = false
-                        expectedLocalPlaying = false
-                        hasObservedPlayingForIntent = false
-                        _uiState.update { it.copy(playback = it.playback.copy(isPlaying = false)) }
-                        showBanner("该曲目暂不支持手表本地播放")
-                    }
-                }
+                launchWatchFallbackForTrack(track = track, markBlocked = true)
             }
             is LocalAudioEvent.Error -> {
                 expectedLocalPlaying = false
@@ -365,6 +333,72 @@ class SpotWearViewModel(
                 } else {
                     showBanner("手表音频错误：$message")
                 }
+            }
+        }
+    }
+
+    private fun launchWatchFallbackForTrack(
+        track: Track?,
+        markBlocked: Boolean = false
+    ) {
+        val fallback = fallbackAudioPlayer
+        if (track == null || fallback == null) {
+            expectedLocalPlaying = false
+            hasObservedPlayingForIntent = false
+            _uiState.update { it.copy(playback = it.playback.copy(isPlaying = false)) }
+            showBanner("该曲目暂不支持手表本地播放")
+            return
+        }
+        fallbackJob?.cancel()
+        val targetTrackId = track.id
+        fallbackJob = viewModelScope.launch {
+            val started = fallback.playTrack(
+                title = track.title,
+                artist = track.artist,
+                spotifyPreviewUrl = track.previewUrl,
+                expectedDurationMs = track.durationMs
+            )
+            val latest = _uiState.value
+            if (latest.playback.currentTrack?.id != targetTrackId ||
+                latest.playback.activeDevice?.id != WATCH_SPEAKER_DEVICE.id ||
+                expectedLocalPlaying == false
+            ) {
+                if (started) fallback.stop()
+                return@launch
+            }
+            if (started) {
+                isFallbackActive = true
+                if (markBlocked) {
+                    librespotAudioKeyBlocked = true
+                }
+                expectedLocalPlaying = true
+                _uiState.update {
+                    it.copy(playback = it.playback.copy(isPlaying = true, progressMs = 0L))
+                }
+                val banner = if (fallback.lastPlaybackIsFullTrack) {
+                    "已切换全曲外放 (YouTube Music)"
+                } else {
+                    "Spotify 密钥受限，已切换扬声器试听外放"
+                }
+                showBanner(banner)
+            } else {
+                isFallbackActive = false
+                expectedLocalPlaying = false
+                hasObservedPlayingForIntent = false
+                _uiState.update { it.copy(playback = it.playback.copy(isPlaying = false)) }
+                showBanner("该曲目暂不支持手表本地播放")
+            }
+        }
+    }
+
+    private fun playOnWatchSpeaker(engine: LocalAudioEngine, track: Track, positionMs: Long) {
+        if (librespotAudioKeyBlocked && fallbackAudioPlayer != null) {
+            launchWatchFallbackForTrack(track = track, markBlocked = true)
+            return
+        }
+        viewModelScope.launch {
+            if (ensureLocalConnected(engine)) {
+                engine.playTrack(track.uri, positionMs)
             }
         }
     }
@@ -579,8 +613,8 @@ class SpotWearViewModel(
                         if (track == null) {
                             _uiState.update { it.copy(playback = it.playback.copy(isPlaying = false)) }
                             showBanner("请先选择一首曲目")
-                        } else if (ensureLocalConnected(engine)) {
-                            engine.playTrack(track.uri, current.progressMs)
+                        } else {
+                            playOnWatchSpeaker(engine, track, current.progressMs)
                         }
                     } else {
                         engine.play()
@@ -623,9 +657,7 @@ class SpotWearViewModel(
         viewModelScope.launch {
             if (isLocalWatchSpeakerPlayback()) {
                 val engine = localAudioEngine ?: return@launch
-                if (ensureLocalConnected(engine)) {
-                    engine.playTrack(track.uri, 0L)
-                }
+                playOnWatchSpeaker(engine, track, 0L)
             } else if (_uiState.value.mode == AppMode.SPOTIFY_CONNECTED) {
                 repository.playOrResume(contextUri = contextPlaylist?.uri, trackUri = track.uri)
             }
@@ -666,9 +698,7 @@ class SpotWearViewModel(
                         showBanner("正在播放 ${playlist.name}")
                         if (isLocalWatchSpeakerPlayback()) {
                             val engine = localAudioEngine ?: return@launch
-                            if (ensureLocalConnected(engine)) {
-                                engine.playTrack(first.uri, 0L)
-                            }
+                            playOnWatchSpeaker(engine, first, 0L)
                         } else {
                             repository.setShuffle(shuffle)
                             repository.playOrResume(contextUri = playlist.uri)
@@ -702,9 +732,7 @@ class SpotWearViewModel(
         viewModelScope.launch {
             if (isLocalWatchSpeakerPlayback()) {
                 val engine = localAudioEngine ?: return@launch
-                if (ensureLocalConnected(engine)) {
-                    engine.playTrack(first.uri, 0L)
-                }
+                playOnWatchSpeaker(engine, first, 0L)
             } else if (_uiState.value.mode == AppMode.SPOTIFY_CONNECTED) {
                 repository.setShuffle(shuffle)
                 repository.playOrResume(contextUri = playlist.uri)
@@ -753,9 +781,7 @@ class SpotWearViewModel(
             if (isLocalWatchSpeakerPlayback()) {
                 val engine = localAudioEngine ?: return@launch
                 val track = selectedNextTrack ?: return@launch
-                if (ensureLocalConnected(engine)) {
-                    engine.playTrack(track.uri, 0L)
-                }
+                playOnWatchSpeaker(engine, track, 0L)
             } else if (_uiState.value.mode == AppMode.SPOTIFY_CONNECTED) {
                 repository.skipNext()
             }
@@ -804,9 +830,7 @@ class SpotWearViewModel(
                     stopFallbackIfActive()
                     val engine = localAudioEngine ?: return@launch
                     val track = selectedPrevTrack ?: return@launch
-                    if (ensureLocalConnected(engine)) {
-                        engine.playTrack(track.uri, 0L)
-                    }
+                    playOnWatchSpeaker(engine, track, 0L)
                 }
             } else if (_uiState.value.mode == AppMode.SPOTIFY_CONNECTED) {
                 repository.skipPrevious()
@@ -1227,6 +1251,7 @@ class SpotWearViewModel(
                     expiresInSeconds = audioExpiresInSeconds,
                     clientId = audioClientId?.ifBlank { null }
                 )
+                librespotAudioKeyBlocked = false
                 localAudioEngine?.disconnect()
             }
             (repository as? HybridSpotifyRepository)?.setForceDemoMode(false)
@@ -1314,6 +1339,7 @@ class SpotWearViewModel(
         if (nextDemo) {
             expectedLocalPlaying = false
             hasObservedPlayingForIntent = false
+            librespotAudioKeyBlocked = false
             stopFallbackIfActive()
             localAudioEngine?.pause()
         }
@@ -1328,6 +1354,7 @@ class SpotWearViewModel(
         viewModelScope.launch {
             expectedLocalPlaying = false
             hasObservedPlayingForIntent = false
+            librespotAudioKeyBlocked = false
             stopFallbackIfActive()
             localAudioEngine?.disconnect()
             repository.disconnectSpotify()

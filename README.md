@@ -16,10 +16,10 @@ A standalone **Wear OS 3+** / **OPPO Watch** Spotify client built with **Kotlin*
   - Three selectable backdrop modes (`CoverBackdropEngine.kt`): **Ambient Color (取色氛围)**, **Cover Blur (封面模糊 — 2D Gaussian blur + vertical lighting + WCAG normalization)**, and **Pure Black OLED (纯黑 OLED)**.
 - **Spotify Connect Remote Control / Spotify Connect 远程控制**
   - Built-in interactive **Demo Mode** out of the box, plus full **Spotify Web API** integration (PKCE OAuth 2.0, playlists, liked tracks, search, queue, shuffle/repeat, sleep timer, and Connect device switching/playback control).
-- **Watch Speaker Direct Playback (`librespot v0.8` JNI + `AudioTrack`) & Preview Fallback / 手表扬声器直出与试听兜底**
+- **Watch Speaker Direct Playback (`librespot v0.8` JNI + `AudioTrack`) & Full-Length Fallback / 手表扬声器直出与全曲兜底外放**
   - Embedded Rust `librespot v0.8` (`rust-audio/`, patched `librespot-core` for OAuth/login5/Android cache `tmp_dir`) bridged via JNI (`LibrespotNativeBridge`) into Android `AudioTrack` (`WatchSpeakerAudioEngine`, 44.1 kHz stereo PCM16).
   - **Dual-token authentication** (`access_token` for Web API + optional `audio_access_token` / `audio_refresh_token` for `librespot` audio sessions).
-  - **Automatic preview fallback (`PreviewFallbackPlayer`)**: when newer Spotify accounts encounter server-side `AudioKey(0, 1)` restrictions (`LocalAudioEvent.Unavailable`), SpotWear automatically falls back to Spotify `preview_url` or public iTunes Search preview audio via Android `MediaPlayer` so watch speaker playback continues smoothly.
+  - **Automatic full-length fallback (`NewPipeAudioResolver` + `PreviewFallbackPlayer`, v1.1.0)**: when newer Spotify accounts encounter server-side `AudioKey(0, 1)` restrictions (`LocalAudioEvent.Unavailable`), SpotWear automatically matches full-length DRM-free YouTube Music M4A audio via `NewPipeExtractor` and streams it through an `OkHttpMediaDataSource` into Android `MediaPlayer` (falling back to Spotify `preview_url` / iTunes Search 30s preview if unavailable), with a session fast-path so subsequent tracks switch directly without waiting for `librespot` to time out.
 - **OPPO Watch (`OWW231`) & Multi-ABI Compatibility / OPPO Watch 与多架构兼容**
   - Prebuilt native `libspotwear_audio.so` included for `arm64-v8a`, `armeabi-v7a` (OPPO Watch `OWW231`), and `x86` (Wear OS emulators).
   - Configured with `Theme.DeviceDefault.NoActionBar` fullscreen styling, `com.google.android.wearable` marked `required="false"`, and `com.google.android.wearable.standalone=true`.

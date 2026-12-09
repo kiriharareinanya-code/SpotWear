@@ -122,7 +122,8 @@ class SpotWearViewModelLocalAudioTest {
     }
 
     private class FakeFallbackAudioPlayer(
-        var playResult: Boolean = true
+        var playResult: Boolean = true,
+        override var lastPlaybackIsFullTrack: Boolean = false
     ) : FallbackAudioPlayer {
         override var isPlaying: Boolean = false
         override var onCompletion: (() -> Unit)? = null
@@ -137,7 +138,8 @@ class SpotWearViewModelLocalAudioTest {
         override suspend fun playTrack(
             title: String,
             artist: String,
-            spotifyPreviewUrl: String?
+            spotifyPreviewUrl: String?,
+            expectedDurationMs: Long
         ): Boolean {
             playedRequests += Triple(title, artist, spotifyPreviewUrl)
             isPlaying = playResult
@@ -569,11 +571,51 @@ class SpotWearViewModelLocalAudioTest {
         assertEquals(listOf(12_000L), fallback.seekPositions)
         assertTrue(engine.seekPositions.isEmpty())
 
-        // Fallback completion auto-advances to trackB
+        // Fallback completion auto-advances to trackB via session AudioKey fast-path
+        val enginePlaysBeforeSkip = engine.playedTracks.size
         fallback.onCompletion?.invoke()
         runCurrent()
         assertEquals(trackB.id, vm.uiState.value.playback.currentTrack?.id)
-        assertEquals(trackB.uri to 0L, engine.playedTracks.last())
+        assertEquals(enginePlaysBeforeSkip, engine.playedTracks.size)
+        assertEquals(Triple(trackB.title, trackB.artist, trackB.previewUrl), fallback.playedRequests.last())
+    }
+
+    @Test
+    fun `full-track fallback banner and session fast-path persist until disconnect`() = runTest {
+        val repo = ConnectedSpotifyRepository()
+        val engine = FakeLocalAudioEngine()
+        val fallback = FakeFallbackAudioPlayer(playResult = true, lastPlaybackIsFullTrack = true)
+        val vm = SpotWearViewModel(
+            repository = repo,
+            localAudioEngine = engine,
+            fallbackAudioPlayer = fallback,
+            enableTicker = false
+        )
+        advanceUntilIdle()
+
+        val trackA = DemoCatalog.tracks[0]
+        val trackB = DemoCatalog.tracks[1]
+
+        vm.playTrack(trackA)
+        runCurrent()
+        assertEquals(1, engine.playedTracks.size)
+
+        engine.emitEvent(LocalAudioEvent.Unavailable(trackA.id))
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals("已切换全曲外放 (YouTube Music)", vm.uiState.value.statusBanner)
+
+        // Subsequent track skips librespot wait and uses fallback directly
+        vm.playTrack(trackB)
+        runCurrent()
+        assertEquals(1, engine.playedTracks.size)
+        assertEquals(2, fallback.playedRequests.size)
+        assertEquals(trackB.title, fallback.playedRequests.last().first)
+
+        // Disconnecting clears the blocked flag so a new session tries librespot again
+        vm.disconnectSpotify()
+        runCurrent()
+        assertFalse(fallback.isPlaying)
     }
 
     @Test
@@ -605,17 +647,14 @@ class SpotWearViewModelLocalAudioTest {
         runCurrent()
         assertTrue(fallback.isPlaying)
 
-        // Switching to a new track stops active fallback
+        // Switching to a new track stops the active fallback first, then fast-path starts trackB directly
         vm.playTrack(trackB)
         runCurrent()
         assertEquals(1, fallback.stopCalls)
-        assertFalse(fallback.isPlaying)
-
-        // Trigger fallback again then switch to a remote device
-        engine.emitEvent(LocalAudioEvent.Unavailable(trackB.id))
-        runCurrent()
         assertTrue(fallback.isPlaying)
+        assertEquals(trackB.title, fallback.playedRequests.last().first)
 
+        // Switching to a remote Connect device stops the active fallback cleanly
         vm.selectDevice(remoteSpeaker)
         runCurrent()
         assertEquals(2, fallback.stopCalls)
@@ -625,8 +664,6 @@ class SpotWearViewModelLocalAudioTest {
         vm.selectDevice(SpotWearViewModel.WATCH_SPEAKER_DEVICE)
         fallback.playResult = false
         vm.playTrack(trackA)
-        runCurrent()
-        engine.emitEvent(LocalAudioEvent.Unavailable(trackA.id))
         advanceTimeBy(100)
         runCurrent()
         assertFalse(vm.uiState.value.playback.isPlaying)
